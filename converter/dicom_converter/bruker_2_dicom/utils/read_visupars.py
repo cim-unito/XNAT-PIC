@@ -95,8 +95,11 @@ def read_visupars_parameters(filename):
                     second_part[i].replace(">", "") for i in range(len(second_part))
                 ]
                 if ":" in second_part[0]:
-                    datestring = " ".join(second_part)
-                    second_part = datetime.strptime(datestring, "%H:%M:%S %d %b %Y")
+                    try:
+                        datestring = " ".join(second_part)
+                        second_part = datetime.strptime(datestring, "%H:%M:%S %d %b %Y")
+                    except:
+                        pass
                 else:
                     pass
                 try:
