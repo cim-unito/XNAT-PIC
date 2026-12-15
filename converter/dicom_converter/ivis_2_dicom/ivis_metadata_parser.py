@@ -24,7 +24,9 @@ class IvisMetadataParser:
         "fluorescent image",
         "readbiasonly image",
         "readbias image",
-        "darkcharge image"
+        "darkcharge image",
+        "saved luminescent corrected image",
+        "saved photographic corrected image",
     }
 
     def __init__(self, metadata_file: Path):

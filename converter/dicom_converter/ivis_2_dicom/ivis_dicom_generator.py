@@ -10,258 +10,229 @@ from PIL import Image
 from pydicom.dataset import FileMetaDataset, FileDataset
 from pydicom.uid import SecondaryCaptureImageStorage, generate_uid, \
     ExplicitVRLittleEndian, PYDICOM_IMPLEMENTATION_UID, UID
+from pydicom.valuerep import format_number_as_ds
 
 from converter.dicom_converter.ivis_2_dicom.ivis_dataclasses.ivis_image_info import IvisImageInfo
-from converter.dicom_converter.ivis_2_dicom.ivis_metadata_parser import \
-    IvisMetadata
+from converter.dicom_converter.ivis_2_dicom.ivis_dataclasses.ivis_scan_info import IvisScanInfo
+from converter.dicom_converter.ivis_2_dicom.ivis_private_tags import \
+    ADDITIONAL_ELEMENT, COMMENTS_ELEMENT, IMAGE_PRIVATE_TAGS, \
+    PRIVATE_CREATOR, PRIVATE_GROUP, ROIS_ELEMENT, TAGS_ELEMENT
 from enums.converter_level import ConverterLevel
 from enums.dicom_modality import DicomModality
 
 
 class IvisDicomGenerator:
-    def __init__(self, metadata_parse: IvisMetadata):
-        self._metadata_parse = metadata_parse
+    SERIES_NUMBERS = {"luminescent": 1, "photograph": 2}
+
+    def __init__(self, scan_info: IvisScanInfo):
+        self._scan_info = scan_info
 
     def generate_dicom(self, dst: Path, level: ConverterLevel) -> tuple[int, list[tuple[Path, Exception]]]:
+        series = self._scan_info.get_series()
+        if not series:
+            return 1, [(
+                self._scan_info.folder,
+                ValueError("No luminescent or photograph image found."),
+            )]
+
         total_scans_tmp = 0
         failed_scans_tmp = []
-        image_list = self._metadata_parse.get_images()
         study_instance_uid = generate_uid()
+        study_date = self._get_study_date(series)
+        general_tags = self._extract_general_tags()
 
-        section_tags = self._extract_section_tags()
+        for series_name, images in series.items():
+            series_instance_uid = generate_uid()
 
-        for ind, image in enumerate(image_list):
-            try:
-                if self._is_valid_scan(image.file_path):
-                    dst_name = self._sanitize_path_component(dst.name)
-                    image_name = self._sanitize_path_component(Path(image.filename).stem)
+            if level == ConverterLevel.EXPERIMENT:
+                dst_tmp = dst / series_name
+            else:
+                dst_name = self._sanitize_path_component(dst.name)
+                dst_tmp = dst.parent.parent / dst_name / series_name
 
-                    if level == ConverterLevel.EXPERIMENT:
-                        dst_tmp = dst / image_name
-                    else:
-                        dst_tmp = dst.parent.parent / dst_name / image_name
-
-                    total_scans_tmp += 1
-
+            for instance_number, image in images:
+                total_scans_tmp += 1
+                try:
                     file_meta = self._build_meta_file()
                     ds = self._build_dataset(file_meta, study_instance_uid)
+                    ds.SpecificCharacterSet = "ISO_IR 192"
+                    ds.SeriesInstanceUID = series_instance_uid
+                    ds.SeriesNumber = self.SERIES_NUMBERS[series_name]
+                    ds.SeriesDescription = series_name
+                    ds.InstanceNumber = instance_number
+                    ds.ImageComments = Path(image.filename).stem
 
                     ds = self._set_patient_info(dst_tmp, ds)
+                    ds = self._set_section_tag(general_tags, ds)
+                    ds = self._set_acquisition_datetime(image, ds)
+                    ds.StudyDate = study_date
 
                     img = self._load_image(image.file_path)
+                    img, rescale = self._encode_pixels(img)
                     ds = self._set_photometric_interpretation(img, ds)
                     ds = self._set_bits_allocated(img, ds)
                     ds = self._set_windowing_configuration(img, ds)
+                    if rescale:
+                        ds = self._set_rescale(img, rescale, image, ds)
+                    else:
+                        ds = self._set_identity_rescale(
+                            series_name, instance_number, image, ds)
                     ds.PixelData = img.tobytes()
 
-                    ds = self._set_section_tag(section_tags, ds)
+                    ds = self._set_private_tags(image, ds)
 
-                    if image.metadata:
-                        # Private tags for IVIS
-                        ds.add_new((0x0011, 0x0010), "LO", "IVIS_PERKINELMER")
-                        ds = self._set_image_tag(image, ds)
-
-                    out_path = dst_tmp / Path(image.filename).with_suffix(".dcm")
+                    out_path = dst_tmp / f"{Path(image.filename).stem}.dcm"
                     self._write_dicom(out_path, ds)
 
-            except Exception as exc:
-                failed_scans_tmp.append((image.file_path, exc))
-                continue
+                except Exception as exc:
+                    failed_scans_tmp.append((image.file_path, exc))
 
         return total_scans_tmp, failed_scans_tmp
 
-    def _extract_section_tags(self) -> dict:
-        tags = {}
+    def _extract_general_tags(self) -> dict:
+        info = self._scan_info.click_info
+        tags = {
+            "SoftwareVersions": info.software_version[:64],
+            "PatientSex": info.sex,
+            "PatientSpeciesDescription": info.animal_model[:64],
+            "StrainDescription": info.animal_strain,
+            "StudyID": info.experiment[:16],
+            "OperatorsName": info.user_id[:64],
+            "InstitutionalDepartmentName": info.group[:64],
+            "DeviceSerialNumber": info.camera_system_id[:64],
+            "StationName": info.camera_system_alias[:16],
+            "ManufacturerModelName": info.system_configuration[:64],
+            "Manufacturer": "PerkinElmer",
+            "DetectorType": self._normalize_cs(info.camera_type),
+            "DetectorID": info.camera_ccd_type[:16],
+        }
 
-        sections_list = self._metadata_parse.get_sections()
+        if info.click_index:
+            tags["AcquisitionNumber"] = int(info.click_index)
+        if info.animal_number:
+            tags["PatientID"] = info.animal_number[:64]
 
-        for section in sections_list:
-            if section.name == "ClickNumber":
-                tags["SoftwareVersions"] = self._stringify(
-                    section.get_metadata_value("Living Image Version")
-                )
-
-                value = self._stringify(
-                    section.get_metadata_value("ClickNumber Index")
-                )
-                if value:
-                    tags["InstanceNumber"] = int(value)
-
-            elif section.name == "User Label Name Set":
-                value = self._stringify(
-                    section.get_metadata_value("Animal Number")
-                )
-                if value:
-                    tags["PatientID"] = value
-
-                tags["PatientSex"] = self._stringify(
-                    section.get_metadata_value("Sex")
-                )
-                tags["PatientSpeciesDescription"] = self._stringify(
-                    section.get_metadata_value("Animal Model")
-                )
-                tags["StrainDescription"] = self._stringify(
-                    section.get_metadata_value("Animal Strain")
-                )
-                tags["StudyID"] = self._stringify(
-                    section.get_metadata_value("Experiment")
-                )
-
-            elif section.name == "User Input":
-                tags["OperatorsName"] = self._stringify(
-                    section.get_metadata_value("User ID")
-                )
-                tags["InstitutionalDepartmentName"] = self._stringify(
-                    section.get_metadata_value("Group")
-                )
-
-            elif section.name == "Analysis User Input":
-                pass
-
-            elif section.name == "Camera System Info":
-                tags["DeviceSerialNumber"] = self._stringify(
-                    section.get_metadata_value("Camera System ID")
-                )
-                tags["StationName"] = self._stringify(
-                    section.get_metadata_value("Camera System alias")
-                )
-                tags["ManufacturerModelName"] = self._stringify(
-                    section.get_metadata_value("System Configuration")
-                )
-                tags["Manufacturer"] = "PerkinElmer"
-
-                tags["DetectorType"] = self._normalize_cs(
-                    section.get_metadata_value("Camera Type")
-                )
-                tags["DetectorID"] = self._stringify(
-                    section.get_metadata_value("Camera CCD Type")
-                )
-
-            elif section.name == "Graph Controls":
-                value = self._stringify(
-                    section.get_metadata_value("Calibration Value Per Count")
-                )
-                if value:
-                    tags["RescaleSlope"] = float(value)
-
-                tags["RescaleIntercept"] = 0.0
-                tags["RescaleType"] = self._stringify(
-                    section.get_metadata_value("Intensity Calibration")
-                )
-
-                reversed_value = self._stringify(
-                    section.get_metadata_value("Reversed")
-                )
-                tags["PixelIntensityRelationship"] = (
-                    "INVERSE" if reversed_value == "1" else "LIN"
-                )
-
-                value = self._stringify(
-                    section.get_metadata_value("Rotation")
-                )
-                if value:
-                    tags["ImageRotation"] = int(value)
+        if info.has_graph_controls:
+            tags["PixelIntensityRelationship"] = (
+                "INVERSE" if info.reversed == "1" else "LIN"
+            )
+            if info.rotation:
+                tags["ImageRotation"] = int(info.rotation)
 
         return tags
 
-    def _set_image_tag(self, image: IvisImageInfo, ds: FileDataset) -> FileDataset:
-        ds.SeriesDescription = image.section
+    def _set_private_tags(self, image: IvisImageInfo, ds: FileDataset) -> FileDataset:
+        analyzed = self._scan_info.analyzed
+        elements = []
+        additional = []
+        known_keys = {key: (element, vr)
+                      for element, (key, vr) in IMAGE_PRIVATE_TAGS.items()}
 
-        ds = self._set_acquisition_datetime(image, ds)
+        for key, value in image.metadata.items():
+            text = "; ".join(map(str, value)) if isinstance(value, list) else str(value)
+            text = text.strip()
+            if not text:
+                continue
 
-        # -------- COMMON ----------
-        value = self._stringify(image.get_metadata_value("Binning Factor"))
-        if value:
-            ds.add_new((0x0011, 0x1001), "US", int(value))
+            element, vr = known_keys.get(key, (None, None))
+            converted = self._convert_private_value(text, vr) if vr else None
+            if converted is None:
+                additional.append(f"{key}: {text}")
+            else:
+                elements.append((element, vr, converted))
 
-        if "photo" in image.section:
-            value = self._stringify(image.get_metadata_value("f Number"))
-            if value:
-                ds.add_new((0x0011, 0x1002), "US", int(value))
+        for element, text in (
+                (ROIS_ELEMENT, analyzed.rois),
+                (TAGS_ELEMENT, analyzed.tags),
+                (COMMENTS_ELEMENT, analyzed.comments),
+                (ADDITIONAL_ELEMENT, "\n".join(additional))):
+            if text:
+                elements.append((element, "UT", text))
 
-            ds.add_new((0x0011, 0x1003), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Field of View")))
-
-            value = self._stringify(image.get_metadata_value("Filter Position"))
-            if value:
-                ds.add_new((0x0011, 0x1004), "US", int(value))
-
-            ds.add_new((0x0011, 0x1005), "LO",
-                       self._stringify(
-                           image.get_metadata_value("Emission filter")))
-
-            ds.add_new((0x0011, 0x1006), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Exposure Time Sec")))
-
-        elif "readbias" in image.section:
-            ds.add_new((0x0011, 0x1007), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Read Bias Level")))
-
-            ds.add_new((0x0011, 0x1008), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Demand Temperature")))
-
-            ds.add_new((0x0011, 0x1009), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Measured Temperature")))
-
-            value = self._stringify(image.get_metadata_value("Data Multiplier"))
-            if value:
-                ds.add_new((0x0011, 0x1010), "US", int(value))
-
-            ds.add_new((0x0011, 0x1011), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Background Exposure (Seconds)")))
-
-        elif "luminescent" in image.section:
-            ds.add_new((0x0011, 0x1012), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Luminescent Exposure (Seconds)")))
-
-            ds.add_new((0x0011, 0x1013), "LO",
-                       self._stringify(
-                           image.get_metadata_value("Luminescent Exposure Units")))
-
-            value = self._stringify(image.get_metadata_value("f Number"))
-            if value:
-                ds.add_new((0x0011, 0x1002), "US", int(value))
-
-            ds.add_new((0x0011, 0x1003), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Field of View")))
-
-            ds.add_new((0x0011, 0x1007), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Read Bias Level")))
-
-            ds.add_new((0x0011, 0x1005), "LO",
-                       self._stringify(
-                           image.get_metadata_value("Emission filter")))
-
-            value = self._stringify(image.get_metadata_value("Filter Position"))
-            if value:
-                ds.add_new((0x0011, 0x1004), "US", int(value))
-
-            ds.add_new((0x0011, 0x1014), "LO",
-                       self._stringify(
-                           image.get_metadata_value("Excitation filter")))
-
-            ds.add_new((0x0011, 0x1008), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Demand Temperature")))
-
-            ds.add_new((0x0011, 0x1009), "DS",
-                       self._stringify(
-                           image.get_metadata_value("Measured Temperature")))
+        if elements:
+            ds.add_new((PRIVATE_GROUP, 0x0010), "LO", PRIVATE_CREATOR)
+            for element, vr, value in elements:
+                ds.add_new((PRIVATE_GROUP, element), vr, value)
 
         return ds
 
     @staticmethod
-    def _is_valid_scan(path: Path) -> bool:
-        return path.is_file()
+    def _convert_private_value(text: str, vr: str) -> str | int | None:
+        """Return the value for the given VR, None if it cannot hold it."""
+        if vr == "US":
+            return int(text) if text.isdecimal() and int(text) <= 65535 else None
+
+        if vr == "DS":
+            try:
+                valid = len(text) <= 16 and np.isfinite(float(text)) and "_" not in text
+            except ValueError:
+                return None
+            return text if valid else None
+
+        # A backslash would split an LO into several values.
+        return text if len(text) <= 64 and "\\" not in text else None
+
+    @staticmethod
+    def _encode_pixels(img: np.ndarray) -> tuple[np.ndarray, tuple[str, str] | None]:
+        """
+        Scale floating point images to uint16. Returns the stored pixels and
+        (slope, intercept) as DS strings, None when no scaling is needed.
+        """
+        if not np.issubdtype(img.dtype, np.floating):
+            return img, None
+
+        values = img.astype(np.float64)
+        if not np.isfinite(values).all():
+            raise ValueError("The image contains NaN or infinite values.")
+
+        vmin, vmax = values.min(), values.max()
+        slope = (vmax - vmin) / 65535 if vmax > vmin else 1.0
+
+        # Quantize with the rounded values that will be written in the file.
+        slope_ds = format_number_as_ds(float(slope))
+        intercept_ds = format_number_as_ds(float(vmin))
+        stored = np.rint((values - float(intercept_ds)) / float(slope_ds))
+
+        return np.clip(stored, 0, 65535).astype(np.uint16), (slope_ds, intercept_ds)
+
+    @staticmethod
+    def _set_rescale(img: np.ndarray, rescale: tuple[str, str],
+                     image: IvisImageInfo, ds: FileDataset) -> FileDataset:
+        slope, intercept = map(float, rescale)
+        ds.RescaleSlope, ds.RescaleIntercept = rescale
+        ds.RescaleType = str(
+            image.get_metadata_value("Intensity Calibration") or "US")
+
+        # The window applies to rescaled values.
+        low = int(img.min()) * slope + intercept
+        high = int(img.max()) * slope + intercept
+        ds.WindowCenter = format_number_as_ds((low + high) / 2)
+        ds.WindowWidth = format_number_as_ds((high - low) or 1.0)
+
+        return ds
+
+    @staticmethod
+    def _set_identity_rescale(series_name: str, instance_number: int,
+                              image: IvisImageInfo, ds: FileDataset) -> FileDataset:
+        """Unscaled pixels: raw images and photographs are camera counts."""
+        ds.RescaleSlope = "1"
+        ds.RescaleIntercept = "0"
+        if series_name == "luminescent" and instance_number == 2:
+            ds.RescaleType = str(
+                image.get_metadata_value("Intensity Calibration") or "US")
+        else:
+            ds.RescaleType = "counts"
+
+        return ds
+
+    @staticmethod
+    def _get_study_date(series: dict) -> str:
+        """Earliest acquisition date, shared by every file of the study."""
+        dates = [
+            dt for images in series.values() for _, image in images
+            if (dt := IvisDicomGenerator._parse_acquisition_datetime(image))
+        ]
+        return min(dates, default=datetime.now()).strftime("%Y%m%d")
 
     @staticmethod
     def _build_meta_file() -> FileMetaDataset:
@@ -439,12 +410,6 @@ class IvisDicomGenerator:
         return value
 
     @staticmethod
-    def _stringify(value: str | None) -> str | None:
-        if value is None:
-            return ""
-        return str(value).strip()
-
-    @staticmethod
     def _normalize_cs(value: str | None) -> str:
         if value is None:
             return ""
@@ -453,23 +418,22 @@ class IvisDicomGenerator:
         return text[:16]
 
     @staticmethod
-    def _set_acquisition_datetime (image: IvisImageInfo, ds: FileDataset) -> FileDataset:
+    def _parse_acquisition_datetime(image: IvisImageInfo) -> datetime | None:
         raw_date = image.get_metadata_value("Acquisition Date")
         raw_time = image.get_metadata_value("Acquisition Time")
 
         try:
-            if not raw_date or not raw_time:
-                raise ValueError("Acquisition date or time missing")
-
-            dt = datetime.strptime(
+            return datetime.strptime(
                 f"{str(raw_date).strip()} {str(raw_time).strip()}",
                 "%A, %B %d, %Y %H:%M:%S"
             )
-
         except ValueError:
-            dt = datetime.now()
+            return None
 
-        ds.StudyDate = dt.strftime("%Y%m%d")
+    @staticmethod
+    def _set_acquisition_datetime(image: IvisImageInfo, ds: FileDataset) -> FileDataset:
+        dt = IvisDicomGenerator._parse_acquisition_datetime(image) or datetime.now()
+
         ds.AcquisitionDate = dt.strftime("%Y%m%d")
         ds.AcquisitionTime = dt.strftime("%H%M%S")
 
