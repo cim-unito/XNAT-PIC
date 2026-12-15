@@ -99,7 +99,8 @@ class DicomCompatibilityService:
         ds.ImageType = ["DERIVED", "SECONDARY", "OTHER"]
         if not hasattr(ds, "Modality"):
             ds.Modality = DicomModality.OT.value
-
+        if not hasattr(ds, "PlanarConfiguration"):
+            ds.PlanarConfiguration = 0
         filename = f"{dicom_file.stem}.dcm"
         new_file = ds
         return [(new_file, filename)]
